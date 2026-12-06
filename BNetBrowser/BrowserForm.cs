@@ -164,6 +164,7 @@ namespace BNetBrowser
         // kiosk mode
         private WebView2 kioskBrowser;
         private bool waiting = false;
+        private BoardKeyGuard boardGuard;   // Pico / Arduino key isolation
 
         // WebView2 profile folder (cookies, cache). Must be writable.
         private static readonly string DataFolder = Path.Combine(
@@ -214,6 +215,9 @@ namespace BNetBrowser
         private void BrowserForm_Load(object sender, EventArgs e)
         {
             trimTimer.Start();
+
+            // Pico / Arduino keys go only to this browser (normal mode and kiosk mode)
+            StartBoardGuard();
 
             if (kioskMode)
             {
@@ -473,6 +477,7 @@ namespace BNetBrowser
             if (browser == null) return false;
 
             browserFallbackActive = true;
+            StopBoardGuard();   // another browser owns the screen now; do not swallow keys for it
 
             if (kioskMode)
             {
@@ -945,6 +950,91 @@ namespace BNetBrowser
                 return false;
             }
             catch { return false; }
+        }
+
+        // ================= Board input (Pico / Arduino) =================
+
+        private WebView2 ActiveWebView()
+        {
+            return kioskMode ? kioskBrowser : Current();
+        }
+
+        private void StartBoardGuard()
+        {
+            if (boardGuard != null) return;
+            try
+            {
+                boardGuard = new BoardKeyGuard();
+                BoardKeyEventArgs.UseCircledDigits = false;  // plain digits 0-9 go to the page
+
+                // Physical digits are blocked while this window is active. In normal mode they are
+                // allowed while the address bar has focus, so URLs can still be typed.
+                boardGuard.PhysicalPolicy = (!kioskMode && txtUrl.Focused)
+                    ? PhysicalKeyboardPolicy.Allow : PhysicalKeyboardPolicy.BlockDigits;
+                if (!kioskMode)
+                {
+                    txtUrl.GotFocus += TxtUrl_GotFocus;
+                    txtUrl.LostFocus += TxtUrl_LostFocus;
+                }
+
+                boardGuard.BoardKeyPressed += BoardGuard_BoardKeyPressed;
+                boardGuard.Start();
+                BoardKeyGuard.Log("BrowserForm: guard running (kioskMode=" + kioskMode + ")");
+            }
+            catch (Exception ex)
+            {
+                BoardKeyGuard.Log("BrowserForm: guard could not start: " + ex);
+                StopBoardGuard();
+            }
+        }
+
+        private void TxtUrl_GotFocus(object sender, EventArgs e)
+        {
+            if (boardGuard != null) boardGuard.PhysicalPolicy = PhysicalKeyboardPolicy.Allow;
+        }
+
+        private void TxtUrl_LostFocus(object sender, EventArgs e)
+        {
+            if (boardGuard != null) boardGuard.PhysicalPolicy = PhysicalKeyboardPolicy.BlockDigits;
+        }
+
+        // runs on the UI thread
+        private void BoardGuard_BoardKeyPressed(object sender, BoardKeyEventArgs e)
+        {
+            WebView2 wb = ActiveWebView();
+            if (IsDisposed || wb == null || wb.IsDisposed || wb.CoreWebView2 == null)
+                return;
+
+            // real key events (same as typing) sent straight to the page, focused or not
+            try
+            {
+                foreach (string json in e.ToCdpEvents())
+                    wb.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", json);
+            }
+            catch
+            {
+                try { wb.CoreWebView2.ExecuteScriptAsync(e.ToDispatchScript()); } catch { }
+            }
+        }
+
+        private void StopBoardGuard()
+        {
+            if (boardGuard == null) return;
+            try
+            {
+                txtUrl.GotFocus -= TxtUrl_GotFocus;
+                txtUrl.LostFocus -= TxtUrl_LostFocus;
+                boardGuard.BoardKeyPressed -= BoardGuard_BoardKeyPressed;
+                boardGuard.Dispose();
+            }
+            catch { }
+            boardGuard = null;
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            StopBoardGuard();
+            base.OnFormClosed(e);
         }
 
         // ================= Keyboard shortcuts =================

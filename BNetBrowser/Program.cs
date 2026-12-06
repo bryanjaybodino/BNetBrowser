@@ -1,4 +1,6 @@
 ﻿using System;
+using System.Diagnostics;
+using System.Threading;
 using System.IO;
 using System.Windows.Forms;
 
@@ -8,6 +10,41 @@ namespace BNetBrowser
     {
         [STAThread]
         static void Main(string[] args)
+        {
+            // Single instance: if BNetBrowser is already running, do not open another one.
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, @"Global\BNetBrowser_SingleInstance", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    BringExistingToFront();
+                    return;
+                }
+                Run(args);
+            }
+        }
+
+        static void BringExistingToFront()
+        {
+            try
+            {
+                Process me = Process.GetCurrentProcess();
+                foreach (Process p in Process.GetProcessesByName(me.ProcessName))
+                {
+                    if (p.Id != me.Id && p.MainWindowHandle != IntPtr.Zero)
+                    {
+                        SetForegroundWindow(p.MainWindowHandle);
+                        break;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        static void Run(string[] args)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
