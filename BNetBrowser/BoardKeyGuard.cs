@@ -140,8 +140,18 @@ namespace BNetBrowser
     // ------------------------------------------------------------------
     public sealed class BoardKeyGuard : IDisposable
     {
-        private const uint VK_APPS = 0x5D;          // Menu key = frame marker
+        private const uint VK_APPS = 0x5D;          // Menu key = frame marker (toggle)
+        private const uint VK_F23 = 0x86;           // F23 = frame start  (harmless if it ever leaks to another app)
+        private const uint VK_F24 = 0x87;           // F24 = frame end
         private const int FrameTimeoutMs = 300;     // a frame stays open this long after its last key
+
+        // Remote desktop clients (process names, lower case). Add yours here if it is not listed.
+        private static readonly string[] RemoteClients = new string[]
+        {
+            "bnet.remotedesktop", "mstsc", "msrdc", "msrdcw", "wfica32", "anydesk", "teamviewer", "rustdesk", "parsecd", "vmconnect"
+        };
+        private const uint RehookCheckMs = 250;     // how often the foreground window is checked
+        private const int RehookEveryMs = 200;      // while a remote client stays in front, hook again this often
 
         // Raised on the UI thread for each key-down from a board.
         public event EventHandler<BoardKeyEventArgs> BoardKeyPressed;
@@ -161,6 +171,9 @@ namespace BNetBrowser
         private Exception startError;
         private IntPtr hook = IntPtr.Zero;
         private LowLevelKeyboardProc hookProc;     // keep a reference so the GC cannot free it
+        private IntPtr lastRemoteWindow = IntPtr.Zero;   // remote-client window we last re-hooked for
+        private int lastRehookTick;
+        private int fgLogged;
         private int logged;
 
         // used on the hook thread only
@@ -247,15 +260,124 @@ namespace BNetBrowser
 
             ready.Set();
 
+            // Remote-desktop clients install their own keyboard hook when they get focus. A hook
+            // installed later runs BEFORE ours and swallows the board keys, so we re-install ours
+            // (on top again) while such a client is the active window. See KeepHookOnTop().
+            SetTimer(IntPtr.Zero, IntPtr.Zero, RehookCheckMs, IntPtr.Zero);
+
             NativeMsg msg;
             while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+            {
+                if (msg.message == WM_TIMER) KeepHookOnTop();
                 DispatchMessage(ref msg);
+            }
 
             if (hook != IntPtr.Zero)
             {
                 UnhookWindowsHookEx(hook);
                 hook = IntPtr.Zero;
             }
+        }
+
+        // ================= Remote desktop support =================
+
+        // Re-installs our hook so it is the first one in the chain again. The new hook is installed
+        // before the old one is removed, so no key is ever missed.
+        private void KeepHookOnTop()
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                string name = (fg == IntPtr.Zero) ? null : ForegroundProcessName(fg);
+                if (name == null)
+                {
+                    lastRemoteWindow = IntPtr.Zero;      // nothing, or our own window
+                    return;
+                }
+
+                // every new foreground window gets a fresh hook; a known remote client also every second
+                int now = Environment.TickCount;
+                bool newWindow = fg != lastRemoteWindow;
+                bool known = IsRemoteName(name);
+                bool due = known && unchecked(now - lastRehookTick) >= RehookEveryMs;
+                if (!newWindow && !due) return;
+
+                IntPtr old = hook;
+                IntPtr fresh;
+                using (Process p = Process.GetCurrentProcess())
+                using (ProcessModule m = p.MainModule)
+                {
+                    fresh = SetWindowsHookEx(WH_KEYBOARD_LL, hookProc, GetModuleHandle(m.ModuleName), 0);
+                }
+                if (fresh == IntPtr.Zero) return;
+
+                hook = fresh;
+                if (old != IntPtr.Zero) UnhookWindowsHookEx(old);
+
+                lastRemoteWindow = fg;
+                lastRehookTick = now;
+                if (newWindow && fgLogged < 20)
+                {
+                    fgLogged++;
+                    uint fgPid;
+                    GetWindowThreadProcessId(fg, out fgPid);
+                    Log("Foreground app: " + name + (known ? " (remote client)" : "") +
+                        " [admin: " + ElevationText(ElevationOf(fgPid)) + ", BNetBrowser admin: " + ElevationText(ElevationOf(CurrentPid)) + "]" +
+                        " - keyboard hook moved to the top");
+                }
+            }
+            catch { }
+        }
+
+        // lower-case process name of the window's owner; null for our own app or when unknown
+        private static string ForegroundProcessName(IntPtr hWnd)
+        {
+            try
+            {
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0 || pid == CurrentPid) return null;
+
+                using (Process p = Process.GetProcessById((int)pid))
+                    return p.ProcessName.ToLowerInvariant();
+            }
+            catch { }
+            return null;
+        }
+
+        // 1 = runs as administrator, 0 = normal, -1 = cannot tell (access denied usually means higher rights)
+        private static int ElevationOf(uint pid)
+        {
+            IntPtr hProc = IntPtr.Zero, hTok = IntPtr.Zero;
+            try
+            {
+                hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc == IntPtr.Zero) return -1;
+                if (!OpenProcessToken(hProc, TOKEN_QUERY, out hTok)) return -1;
+
+                int elevated, len;
+                if (!GetTokenInformation(hTok, TokenElevation, out elevated, 4, out len)) return -1;
+                return elevated != 0 ? 1 : 0;
+            }
+            catch { return -1; }
+            finally
+            {
+                if (hTok != IntPtr.Zero) CloseHandle(hTok);
+                if (hProc != IntPtr.Zero) CloseHandle(hProc);
+            }
+        }
+
+        private static string ElevationText(int e)
+        {
+            return e == 1 ? "yes" : (e == 0 ? "no" : "unknown");
+        }
+
+        private static bool IsRemoteName(string name)
+        {
+            if (name.Contains("remote")) return true;      // any app with "remote" in its name
+            foreach (string r in RemoteClients)
+                if (name == r) return true;
+            return false;
         }
 
         // ================= Keyboard hook =================
@@ -280,6 +402,18 @@ namespace BNetBrowser
                         {
                             inFrame = false;
                             LogFew("Frame timed out");
+                        }
+
+                        // ---- frame marker F23 (start) / F24 (end) ----
+                        if (vk == VK_F23 || vk == VK_F24)
+                        {
+                            if (!isUp)
+                            {
+                                inFrame = (vk == VK_F23);
+                                lastFrameTick = now;
+                                LogFew(inFrame ? "Frame start" : "Frame end");
+                            }
+                            return (IntPtr)1;
                         }
 
                         // ---- frame marker (start / end) ----
@@ -395,6 +529,10 @@ namespace BNetBrowser
         // ================= Win32 interop =================
 
         private const uint WM_QUIT = 0x0012;
+        private const uint WM_TIMER = 0x0113;
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const uint TOKEN_QUERY = 0x0008;
+        private const int TokenElevation = 20;
         private const int WH_KEYBOARD_LL = 13;
         private const int HC_ACTION = 0;
         private const uint LLKHF_INJECTED = 0x00000010;
@@ -444,6 +582,24 @@ namespace BNetBrowser
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool PostThreadMessage(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetTokenInformation(IntPtr tokenHandle, int tokenInformationClass, out int tokenInformation, int tokenInformationLength, out int returnLength);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetTimer(IntPtr hWnd, IntPtr nIDEvent, uint uElapse, IntPtr lpTimerFunc);
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
