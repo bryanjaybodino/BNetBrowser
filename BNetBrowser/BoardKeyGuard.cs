@@ -176,6 +176,14 @@ namespace BNetBrowser
         private int fgLogged;
         private int logged;
 
+        // ---- diagnostics (see Start): helps find out why a board (e.g. Pico) is not recognised ----
+        private bool diag;                 // full key trace, enabled by a "boardguard-debug.txt" file
+        private int diagCount;
+        private int anomalyCount;
+        private int lastMarkerTick;        // when the last F23/F24 arrived
+        private string lastMarkerName = "none";
+        private int framesStarted, framesEnded;
+
         // used on the hook thread only
         private bool inFrame;
         private int lastFrameTick;
@@ -211,7 +219,12 @@ namespace BNetBrowser
                 throw new InvalidOperationException("BoardKeyGuard failed to start: " + ex.Message, ex);
             }
 
-            Log("Started. Policy=" + PhysicalPolicy + ". Board frame: [Menu] digits/Enter [Menu].");
+            diag = File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "boardguard-debug.txt")) ||
+                   File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                            "BNetBrowser", "boardguard-debug.txt"));
+
+            Log("Started. Policy=" + PhysicalPolicy + ". Board frame: [F23] digit/Enter [F24] (or [Menu] ... [Menu])." +
+                (diag ? " DIAGNOSTIC TRACE ON." : ""));
         }
 
         public void Stop()
@@ -397,6 +410,17 @@ namespace BNetBrowser
                         bool isUp = (flags & LLKHF_UP) != 0;
                         int now = Environment.TickCount;
 
+                        if (diag && diagCount < 3000)
+                        {
+                            // full trace: every real key (not only board keys), so the log shows exactly
+                            // what Windows receives from the board
+                            diagCount++;
+                            uint scan = (uint)Marshal.ReadInt32(lParam, 4);
+                            Log("KEY vk=0x" + vk.ToString("X2") + " scan=0x" + scan.ToString("X2") +
+                                " flags=0x" + flags.ToString("X2") + (isUp ? " UP  " : " DOWN") +
+                                " inFrame=" + inFrame + " t=" + now);
+                        }
+
                         // a frame that never got its end marker closes by itself
                         if (inFrame && unchecked(now - lastFrameTick) > FrameTimeoutMs)
                         {
@@ -409,8 +433,17 @@ namespace BNetBrowser
                         {
                             if (!isUp)
                             {
-                                inFrame = (vk == VK_F23);
+                                bool start = (vk == VK_F23);
+                                // a start while a frame is open = the previous end marker never arrived;
+                                // an end with no open frame = the start marker never arrived
+                                if (start && inFrame) Anomaly("F23 while a frame was already open (previous F24 lost)");
+                                if (!start && !inFrame) Anomaly("F24 without an open frame (F23 lost)");
+
+                                inFrame = start;
                                 lastFrameTick = now;
+                                lastMarkerTick = now;
+                                lastMarkerName = start ? "F23" : "F24";
+                                if (start) framesStarted++; else framesEnded++;
                                 LogFew(inFrame ? "Frame start" : "Frame end");
                             }
                             return (IntPtr)1;
@@ -450,6 +483,9 @@ namespace BNetBrowser
                             // normal keyboard must not trigger the kiosk
                             swallowedDown[vk] = true;
                             LogFew("Blocked physical digit vk=0x" + vk.ToString("X"));
+                            // If a board is attached this is the typical "board key lost its F23 start marker" case
+                            Anomaly("Digit 0x" + vk.ToString("X") + " outside a frame was blocked as a physical key (last marker: " +
+                                    lastMarkerName + " " + (lastMarkerTick == 0 ? "never" : unchecked(now - lastMarkerTick) + " ms ago") + ")");
                             return (IntPtr)1;
                         }
                     }
@@ -497,6 +533,14 @@ namespace BNetBrowser
             return pid == CurrentPid;
         }
 
+        // Logs unexpected marker sequences (first 100 only, so the log cannot grow without limit)
+        private void Anomaly(string message)
+        {
+            if (anomalyCount >= 100) return;
+            anomalyCount++;
+            Log("WARN " + message + " [frames started=" + framesStarted + ", ended=" + framesEnded + "]");
+        }
+
         // ================= Log =================
         // %LocalAppData%\BNetBrowser\boardguard.log  (first 40 events only)
 
@@ -509,19 +553,19 @@ namespace BNetBrowser
 
         public static void Log(string message)
         {
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    string dir = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BNetBrowser");
-                    Directory.CreateDirectory(dir);
-                    lock (LogLock)
-                        File.AppendAllText(Path.Combine(dir, "boardguard.log"),
-                            DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + "\r\n");
-                }
-                catch { }
-            });
+            //ThreadPool.QueueUserWorkItem(delegate
+            //{
+            //    try
+            //    {
+            //        string dir = Path.Combine(
+            //            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BNetBrowser");
+            //        Directory.CreateDirectory(dir);
+            //        lock (LogLock)
+            //            File.AppendAllText(Path.Combine(dir, "boardguard.log"),
+            //                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + "\r\n");
+            //    }
+            //    catch { }
+            //});
         }
 
         private static readonly object LogLock = new object();
