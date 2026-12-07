@@ -998,6 +998,8 @@ namespace BNetBrowser
             if (boardGuard != null) boardGuard.PhysicalPolicy = PhysicalKeyboardPolicy.BlockDigits;
         }
 
+        private CoreWebView2 focusEmulatedFor;   // the WebView2 that already has focus emulation switched on
+
         // runs on the UI thread
         private void BoardGuard_BoardKeyPressed(object sender, BoardKeyEventArgs e)
         {
@@ -1008,6 +1010,14 @@ namespace BNetBrowser
             // real key events (same as typing) sent straight to the page, focused or not
             try
             {
+                // While another app (e.g. BNet.RemoteDesktop) is active, the page is not focused and
+                // Chromium may ignore the typed key. Focus emulation makes the page behave as focused.
+                if (!object.ReferenceEquals(focusEmulatedFor, wb.CoreWebView2))
+                {
+                    focusEmulatedFor = wb.CoreWebView2;
+                    wb.CoreWebView2.CallDevToolsProtocolMethodAsync("Emulation.setFocusEmulationEnabled", "{\"enabled\":true}");
+                }
+
                 foreach (string json in e.ToCdpEvents())
                     wb.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", json);
             }

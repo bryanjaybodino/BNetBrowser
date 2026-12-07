@@ -150,8 +150,10 @@ namespace BNetBrowser
         {
             "bnet.remotedesktop", "mstsc", "msrdc", "msrdcw", "wfica32", "anydesk", "teamviewer", "rustdesk", "parsecd", "vmconnect"
         };
-        private const uint RehookCheckMs = 250;     // how often the foreground window is checked
-        private const int RehookEveryMs = 200;      // while a remote client stays in front, hook again this often
+        private const uint RehookCheckMs = 50;      // how often the foreground window is checked
+        private const int RehookEveryMs = 100;      // while a remote client stays in front, hook again this often
+        private const int ForegroundBurstMs = 3000; // after ANY window change, keep re-hooking for this long
+        private const int HealEveryMs = 5000;       // re-hook at least this often (heals a hook Windows silently removed)
 
         // Raised on the UI thread for each key-down from a board.
         public event EventHandler<BoardKeyEventArgs> BoardKeyPressed;
@@ -173,6 +175,12 @@ namespace BNetBrowser
         private LowLevelKeyboardProc hookProc;     // keep a reference so the GC cannot free it
         private IntPtr lastRemoteWindow = IntPtr.Zero;   // remote-client window we last re-hooked for
         private int lastRehookTick;
+        private IntPtr winEventHook = IntPtr.Zero;       // tells us the moment the foreground window changes
+        private WinEventProc winEventProc;               // keep a reference so the GC cannot free it
+        private int lastForegroundChangeTick;
+        private bool haveForegroundChange;
+        private IntPtr cachedFg = IntPtr.Zero;           // process name cache, so the 50 ms check stays cheap
+        private string cachedName;
         private int fgLogged;
         private int logged;
 
@@ -278,6 +286,11 @@ namespace BNetBrowser
             // (on top again) while such a client is the active window. See KeepHookOnTop().
             SetTimer(IntPtr.Zero, IntPtr.Zero, RehookCheckMs, IntPtr.Zero);
 
+            // ...and re-hook the instant the foreground window changes (not only on the timer)
+            winEventProc = OnForegroundChanged;
+            winEventHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero,
+                                           winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
             NativeMsg msg;
             while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
             {
@@ -285,6 +298,11 @@ namespace BNetBrowser
                 DispatchMessage(ref msg);
             }
 
+            if (winEventHook != IntPtr.Zero)
+            {
+                UnhookWinEvent(winEventHook);
+                winEventHook = IntPtr.Zero;
+            }
             if (hook != IntPtr.Zero)
             {
                 UnhookWindowsHookEx(hook);
@@ -298,22 +316,56 @@ namespace BNetBrowser
         // before the old one is removed, so no key is ever missed.
         private void KeepHookOnTop()
         {
+            RehookNow(false);
+        }
+
+        private void OnForegroundChanged(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+                                         int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            RehookNow(true);
+        }
+
+        private void RehookNow(bool foregroundJustChanged)
+        {
             try
             {
+                int now = Environment.TickCount;
+
+                if (foregroundJustChanged)
+                {
+                    // the newly active app (a remote client, usually) installs ITS keyboard hook a moment
+                    // after it gets focus - and that hook would sit in front of ours. So after every
+                    // window change we keep putting ours back on top for a few seconds.
+                    lastForegroundChangeTick = now;
+                    haveForegroundChange = true;
+                }
+
                 IntPtr fg = GetForegroundWindow();
-                string name = (fg == IntPtr.Zero) ? null : ForegroundProcessName(fg);
+                string name;
+                if (fg == cachedFg) name = cachedName;
+                else
+                {
+                    name = (fg == IntPtr.Zero) ? null : ForegroundProcessName(fg);
+                    cachedFg = fg;
+                    cachedName = name;
+                }
+
+                bool heal = unchecked(now - lastRehookTick) >= HealEveryMs;
+                bool newWindow = false, known = false;
+
                 if (name == null)
                 {
                     lastRemoteWindow = IntPtr.Zero;      // nothing, or our own window
-                    return;
+                    if (!heal) return;
                 }
-
-                // every new foreground window gets a fresh hook; a known remote client also every second
-                int now = Environment.TickCount;
-                bool newWindow = fg != lastRemoteWindow;
-                bool known = IsRemoteName(name);
-                bool due = known && unchecked(now - lastRehookTick) >= RehookEveryMs;
-                if (!newWindow && !due) return;
+                else
+                {
+                    newWindow = foregroundJustChanged || fg != lastRemoteWindow;
+                    known = IsRemoteName(name);
+                    bool inBurst = haveForegroundChange && unchecked(now - lastForegroundChangeTick) < ForegroundBurstMs;
+                    bool due = (known || inBurst) && unchecked(now - lastRehookTick) >= RehookEveryMs;
+                    if (!newWindow && !due && !heal) return;
+                }
 
                 IntPtr old = hook;
                 IntPtr fresh;
@@ -327,8 +379,10 @@ namespace BNetBrowser
                 hook = fresh;
                 if (old != IntPtr.Zero) UnhookWindowsHookEx(old);
 
-                lastRemoteWindow = fg;
                 lastRehookTick = now;
+                if (name == null) return;
+
+                lastRemoteWindow = fg;
                 if (newWindow && fgLogged < 20)
                 {
                     fgLogged++;
@@ -551,8 +605,30 @@ namespace BNetBrowser
             Log(message);
         }
 
+        // Logging is OFF unless a file named "boardguard-debug.txt" exists next to BNetBrowser.exe
+        // (or in %LocalAppData%\BNetBrowser). Delete the file to switch it off again.
+        private static bool? logEnabled;
+
+        private static bool LogEnabled()
+        {
+            if (!logEnabled.HasValue)
+            {
+                try
+                {
+                    logEnabled =
+                        File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "boardguard-debug.txt")) ||
+                        File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                                 "BNetBrowser", "boardguard-debug.txt"));
+                }
+                catch { logEnabled = false; }
+            }
+            return logEnabled.Value;
+        }
+
         public static void Log(string message)
         {
+            //if (!LogEnabled()) return;
+
             //ThreadPool.QueueUserWorkItem(delegate
             //{
             //    try
@@ -572,6 +648,9 @@ namespace BNetBrowser
 
         // ================= Win32 interop =================
 
+        private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
         private const uint WM_QUIT = 0x0012;
         private const uint WM_TIMER = 0x0113;
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -583,6 +662,17 @@ namespace BNetBrowser
         private const uint LLKHF_UP = 0x00000080;
 
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        private delegate void WinEventProc(IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+                                           int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+            WinEventProc lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct NativePoint
